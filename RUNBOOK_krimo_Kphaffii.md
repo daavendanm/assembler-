@@ -29,19 +29,21 @@ Two environments, because solving the mapping and assembly tool sets together
 lets conda fall back to a broken bcftools 1.9.
 
 ```bash
-mamba env create -f environment_mapping.yml      # bwa, samtools, bcftools, fastp, kraken2
-mamba env create -f environment_denovo_yeast.yml # SPAdes, QUAST, BUSCO, seqtk  (NOT unicycler)
-mamba install -n denovo-yeast -c conda-forge biopython   # for indel_report.py
+mamba env create -f environment_mapping.yml   # bwa, samtools, bcftools, fastp, kraken2
+mamba env create -f environment_denovo.yml    # SPAdes, Unicycler, QUAST, BUSCO, seqtk, biopython, blast
 ```
 
-Use `environment_denovo_yeast.yml`, **not** `environment_denovo.yml` — see §4.
+Two environments only. There is no separate yeast environment: the
+organism-specific choices are flags (`-A`, `-E`, `-l`, `-g`), not a different
+tool set.
 
 | Script | Environment |
 |---|---|
 | `map_call_consensus.sh` | `mapping` |
-| `denovo_assembly.sh` | `denovo-yeast` |
-| `indel_report.py` | `denovo-yeast` (needs biopython) |
-| `fastani_*.sh`, `mashtree_tree.sh` | `denovo-yeast` + those tools |
+| `denovo_assembly.sh` | `denovo` |
+| `assemble_unmapped.sh` | `denovo` |
+| `indel_report.py` | `denovo` (needs biopython) |
+| `fastani_*.sh`, `mashtree_tree.sh` | `denovo` + those tools |
 
 ---
 
@@ -54,9 +56,9 @@ wrong for *K. phaffii* and **two of them are silent failures**.
 |---|---|---|---|
 | Genome size | — | `9216378` | `-g 9216378` |
 | BUSCO lineage | `bacillales_odb10` | a *saccharomycetes* set | `-l <name>` (§4) |
-| Assembler | Unicycler if installed | **SPAdes** | omit unicycler from the env (§4) |
+| Assembler | Unicycler if installed | **SPAdes** | `-A spades` |
 | Ploidy | `--ploidy 1` | correct as-is — GS115 is haploid | no change |
-| QUAST mode | prokaryotic gene finding | `--eukaryote` | optional patch (§4) |
+| QUAST mode | prokaryotic gene finding | `--eukaryote --fungus` | `-E` |
 | Kraken2 DB | any | **must contain fungi** | `-k`/`-K` a PlusPF/PlusPFP DB |
 
 **Kraken2 is the easiest one to get wrong.** The Standard database holds
@@ -118,48 +120,32 @@ never pool them.
 
 ## 4. The two script changes you need
 
-### a) Force SPAdes instead of Unicycler
+### a) Force SPAdes instead of Unicycler — use `-A spades`
 
-`denovo_assembly.sh` picks the assembler by what is on `PATH`:
+`denovo_assembly.sh` used to pick the assembler purely by what was on `PATH`,
+selecting Unicycler whenever it was installed. Unicycler describes itself as
+*"an assembly pipeline for bacterial genomes"*: it assumes a small number of
+circular replicons and will fight a 4-chromosome eukaryotic genome.
 
-```bash
-if command -v unicycler ...; then ASSEMBLER="unicycler"
-elif command -v spades.py ...; then ASSEMBLER="spades"
-```
+The script now takes **`-A spades|unicycler`**. Pass `-A spades` for anything
+eukaryotic. With no `-A` the old auto-detect behaviour is unchanged, so
+existing bacterial commands keep working.
 
-Unicycler describes itself as *"an assembly pipeline for bacterial genomes"*. It
-assumes a small number of circular replicons and will fight a 4-chromosome
-eukaryotic genome. There is no flag to override the choice, so the fix is to
-keep unicycler out of the environment and let the script fall back to SPAdes:
+`-E` additionally passes `--eukaryote --fungus` to QUAST, whose gene finding is
+otherwise prokaryotic. It affects QUAST only, and warns if you combine it with
+Unicycler.
 
-```yaml
-# environment_denovo_yeast.yml
-name: denovo-yeast
-channels: [conda-forge, bioconda]
-dependencies:
-  - seqtk
-  - fastp
-  - spades          # no unicycler: see RUNBOOK §4
-  - quast
-  - setuptools
-  - busco>=5
-  - kraken2
-  - biopython
-```
-
-(The alternative is a real `-A spades|unicycler` flag on the script — ask if you
-want that patch instead of the environment workaround.)
-
-**Verified.** This fallback was tested against the real script with Unicycler
-removed from `PATH`: the script reported `[3/5] Running spades...` and wrote
-`assembly/contigs.fasta`. The workaround does what it claims.
+Verified against the real script: `-A spades` with Unicycler present on `PATH`
+reports `[3/5] Running spades...` and writes `assembly/contigs.fasta`; `-A`
+with an unknown value exits with an error; omitting `-A` still selects
+Unicycler; `-E` reaches QUAST as `--eukaryote --fungus`.
 
 ### b) BUSCO lineage name depends on your BUSCO version
 
 BUSCO 5 ships `*_odb10` sets; BUSCO 6.1 defaults to `odb12.2`. Do not guess:
 
 ```bash
-conda activate denovo-yeast
+conda activate denovo
 busco --version
 busco --list-datasets | grep -i saccharomyc
 ```
@@ -239,7 +225,7 @@ edited strain.**
 `indel_report.py` exists for precisely this gap. Run it on the BAM from §5.
 
 ```bash
-conda activate denovo-yeast
+conda activate denovo
 
 for s in krimo39 krimo70; do
   python scripts/indel_report.py report \
@@ -270,26 +256,56 @@ could not place. Their coordinates are your integration sites.
 
 ## 7. Step 3 — recover the engineered sequence from the unmapped reads
 
-This step is not in the repo and is the one that actually preserves the
-modification. Assemble the reads that did not match GS115:
+This is the step that actually preserves the modification, and it now has its
+own script: `scripts/assemble_unmapped.sh`. It assembles the reads that did not
+match GS115 and then tells the resulting contigs apart.
 
 ```bash
-conda activate denovo-yeast
+conda activate denovo
 
 for s in krimo39 krimo70; do
-  spades.py --isolate \
+  bash scripts/assemble_unmapped.sh \
     -1 results/${s}/${s}_vs_GS115.unmapped_1.fastq.gz \
     -2 results/${s}/${s}_vs_GS115.unmapped_2.fastq.gz \
     -s results/${s}/${s}_vs_GS115.unmapped_single.fastq.gz \
-    -o results/${s}/unmapped_asm -t 4 -m 16
+    -o results/${s}/unmapped_asm \
+    -t 4 -m 16 -c 200 \
+    -r ref/Kphaffii_GS115.fasta \
+    -q my_edits/expected_constructs.fasta
 done
 ```
 
-Contigs here are, in order of likelihood: your integrated construct, vector
-backbone, mitochondrial sequence if the reference lacked it, and contamination.
-Resolve which is which in §9.
+- **`-s` matters.** A read whose mate mapped but which did not map itself is
+  very often a read spanning an integration junction.
+- **`-r`** BLASTs the contigs against GS115 and marks each as `NOVEL (no
+  reference match)` or `in reference`. A contig with a reference hit is not
+  reference-absent sequence — usually a repeat the MAPQ filter rejected. The
+  NOVEL ones are your candidates.
+- **`-q`** takes your own construct FASTA and reports, per sequence, how much
+  was recovered and at what identity. **This runs entirely locally; nothing is
+  uploaded.** If you would rather not point the script at those files, omit
+  `-q` and BLAST them yourself (§9).
+- **`-k`** optionally screens for contamination — only with a fungi-containing
+  database (§1).
 
----
+Outputs:
+
+| File | Content |
+|---|---|
+| `unmapped_contigs.fasta` | Contigs ≥ `-c` bp |
+| `expected_sequences_recovered.tsv` | Per construct: `RECOVERED` / `PARTIAL` / `POOR` / `NOT FOUND` |
+| `unmapped_contigs_vs_reference.tsv` | Per contig: `NOVEL` vs `in reference` |
+| `unmapped_contigs_length_gc_depth.tsv` | Depth column = copy-number signal |
+| `unmapped_assembly_summary.tsv` | Headline counts, incl. `expected_seqs_recovered  n/N` |
+
+The script deliberately does **not** use SPAdes `--isolate`. That mode assumes
+high, even coverage across one isolate genome; an unmapped-read subset is the
+opposite — a few high-depth islands amid sparse noise — and `--isolate` would
+discard the sparse evidence.
+
+This assembly is a set of fragments from a deliberately biased read subset, not
+a genome. It tells you the construct is present and gives you its sequence;
+§8 is what places it in genomic context.
 
 ## 8. Step 4 — whole-genome de novo assembly
 
@@ -297,7 +313,7 @@ The authoritative sequence for an edited strain. Only this places the edits in
 genomic context with their junctions.
 
 ```bash
-conda activate denovo-yeast
+conda activate denovo
 
 for s in krimo39 krimo70; do
   bash scripts/denovo_assembly.sh \
@@ -308,6 +324,8 @@ for s in krimo39 krimo70; do
     -x 100 \
     -t 4 \
     -l <saccharomycetes set from §4b> \
+    -A spades \
+    -E \
     -r ref/Kphaffii_GS115.fasta
 done
 ```
@@ -319,7 +337,13 @@ done
   "unaligned" against GS115 — that is the edit, not an error.**
 - Add `-k <PlusPF_db>` only with a fungi-containing database (§1).
 
-Confirm from the log that it reports `spades`, not `unicycler`. Then check
+- `-A spades` is **required** here: without it the script auto-selects
+  Unicycler, which is bacteria-only (§4a).
+- `-E` puts QUAST in eukaryotic/fungal mode.
+
+Confirm from the log that it reports `spades`, not `unicycler` (or check
+`assembly_qc_summary.tsv`, which now records `assembler` and
+`assembler_selected_by`). Then check
 `assembly_qc_summary.tsv`: total length near 9.2–9.5 Mb, GC ≈ 41%, and BUSCO
 completeness high. Low BUSCO here means a real assembly problem; low BUSCO with
 `bacillales_odb10` means you used the wrong lineage.
@@ -335,8 +359,8 @@ Your cassette sequences and coordinates stay local; these commands never send
 them anywhere.
 
 ```bash
-conda activate denovo-yeast
-mamba install -n denovo-yeast -c bioconda blast minimap2
+conda activate denovo
+mamba install -n denovo -c bioconda minimap2   # blast is already in environment_denovo.yml
 
 for s in krimo39 krimo70; do
   makeblastdb -in results/${s}/denovo/assembly/contigs.fasta -dbtype nucl \
@@ -349,20 +373,23 @@ for s in krimo39 krimo70; do
          -perc_identity 95 \
     | sort -k1,1 -k4,4nr > results/${s}/edits_in_denovo.tsv
 
-  # Same against the unmapped-read assembly (§7)
-  makeblastdb -in results/${s}/unmapped_asm/contigs.fasta -dbtype nucl \
-              -out results/${s}/unmappeddb
-  blastn -query my_edits/expected_constructs.fasta -db results/${s}/unmappeddb \
-         -outfmt '6 qseqid sseqid pident length qlen sstart send' \
-    > results/${s}/edits_in_unmapped.tsv
 done
 ```
+
+The equivalent check against the unmapped-read assembly is already done for you
+by `assemble_unmapped.sh -q` — read
+`results/<sample>/unmapped_asm/expected_sequences_recovered.tsv` (§7) rather
+than repeating it here. What this section adds is the check against the
+**whole-genome** assembly, which is what shows the construct sitting in its
+genomic context with flanking sequence.
 
 Acceptance criteria per designed element:
 
 1. `length` ≈ `qlen` and `pident` ≈ 100 — present and intact, not a fragment.
-2. Found on a contig that also carries flanking genomic sequence — proves the
-   integration junction assembled, not a free-floating plasmid read.
+2. Found on a whole-genome contig (§8) that also carries flanking genomic
+   sequence — proves the integration junction assembled, rather than a
+   free-floating construct. A hit only in the §7 unmapped-read assembly shows
+   the construct is present but does not locate it.
 3. Intended deletions: **absent** from the de novo contigs *and* present as a
    zero-coverage block in `*.low_coverage.bed` at the expected coordinates.
 4. Integration site from §6's soft-clip clusters matches the designed locus.
@@ -391,10 +418,10 @@ extract + verify (§3)
 map_call_consensus.sh  (§5, env: mapping)
         ↓
    ┌────┴─────────────────────┐
-indel_report.py (§6)    unmapped-read assembly (§7)
+indel_report.py (§6)    assemble_unmapped.sh (§7)
         │                     │
         └────┬────────────────┘
-denovo_assembly.sh (§8, env: denovo-yeast)
+denovo_assembly.sh (§8, env: denovo)
         ↓
 verify edits locally (§9)
 ```

@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# BUSCO writes these into the working directory wherever it is run
+busco_*.log

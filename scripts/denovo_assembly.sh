@@ -3,14 +3,16 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") -1 R1.fastq.gz -2 R2.fastq.gz -g GENOME_SIZE_BP -o OUTPUT_DIR [-x TARGET_COVERAGE] [-t THREADS] [-s SEED] [-r REFERENCE.fasta] [-k KRAKEN2_DB] [-l BUSCO_LINEAGE] [-T]
+Usage: $(basename "$0") -1 R1.fastq.gz -2 R2.fastq.gz -g GENOME_SIZE_BP -o OUTPUT_DIR [-x TARGET_COVERAGE] [-t THREADS] [-s SEED] [-r REFERENCE.fasta] [-k KRAKEN2_DB] [-l BUSCO_LINEAGE] [-A ASSEMBLER] [-E] [-T]
 
 De novo assembly of paired-end Illumina reads, with read trimming and
 assembly QC. Reads are adapter/quality trimmed with fastp, downsampled
 (with seqtk) to a target coverage, since raw coverage far above what an
 assembler needs mostly adds runtime/memory without improving quality, then
 assembled with Unicycler (falls back to SPAdes --isolate if Unicycler is
-not installed). Both are short-read bacterial-genome assemblers; no long
+not installed). Use -A to choose explicitly. Unicycler describes itself as
+an assembly pipeline for BACTERIAL genomes and assumes a small number of
+circular replicons; for a eukaryote (e.g. yeast) pass '-A spades'. No long
 reads are used here.
 
 The assembly is then checked with QUAST (contiguity, optional reference
@@ -41,12 +43,20 @@ Optional:
   -k  Kraken2 database directory. Without it the contamination screen is
       skipped and the summary says so -- do not report the assembly as
       contamination-checked in that case.
-  -l  BUSCO lineage (default: bacillales_odb10)
+  -l  BUSCO lineage (default: bacillales_odb10). This default is BACTERIAL;
+      for a eukaryote pass the right set (e.g. a saccharomycetes one for
+      yeast). Names are version-specific -- BUSCO 5 ships *_odb10, BUSCO 6
+      defaults to odb12 -- so check 'busco --list-datasets' first.
+  -A  Assembler: 'spades' or 'unicycler'. Default: unicycler if it is on
+      PATH, otherwise spades. Unicycler is bacteria-only, so pass
+      '-A spades' for any eukaryotic genome.
+  -E  Genome is eukaryotic: passes --eukaryote --fungus to QUAST, whose
+      gene finding is otherwise prokaryotic. Affects QUAST only.
   -T  Reads are already trimmed; skip fastp
 
 Requires 'seqtk', 'fastp' (unless -T), 'quast.py', 'busco', either
-'unicycler' or 'spades.py', and 'kraken2' if -k is given. All are in
-environment_denovo.yml.
+'unicycler' or 'spades.py' (or the one named by -A), and 'kraken2' if -k
+is given. All are in environment_denovo.yml.
 EOF
     exit 1
 }
@@ -57,9 +67,11 @@ SEED=100
 REFERENCE=""
 KRAKEN_DB=""
 BUSCO_LINEAGE="bacillales_odb10"
+ASSEMBLER_CHOICE=""
+EUKARYOTE=0
 SKIP_TRIM=0
 
-while getopts "1:2:g:o:x:t:s:r:k:l:Th" opt; do
+while getopts "1:2:g:o:x:t:s:r:k:l:A:ETh" opt; do
     case "$opt" in
         1) R1="$OPTARG" ;;
         2) R2="$OPTARG" ;;
@@ -71,6 +83,8 @@ while getopts "1:2:g:o:x:t:s:r:k:l:Th" opt; do
         r) REFERENCE="$OPTARG" ;;
         k) KRAKEN_DB="$OPTARG" ;;
         l) BUSCO_LINEAGE="$OPTARG" ;;
+        A) ASSEMBLER_CHOICE="$OPTARG" ;;
+        E) EUKARYOTE=1 ;;
         T) SKIP_TRIM=1 ;;
         h) usage ;;
         *) usage ;;
@@ -97,13 +111,35 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
 done
 
 ASSEMBLER=""
-if command -v unicycler >/dev/null 2>&1; then
+if [[ -n "$ASSEMBLER_CHOICE" ]]; then
+    case "$ASSEMBLER_CHOICE" in
+        spades)
+            command -v spades.py >/dev/null 2>&1 || { echo "Error: -A spades given but spades.py not found in PATH" >&2; exit 1; }
+            ASSEMBLER="spades"
+            ;;
+        unicycler)
+            command -v unicycler >/dev/null 2>&1 || { echo "Error: -A unicycler given but unicycler not found in PATH" >&2; exit 1; }
+            ASSEMBLER="unicycler"
+            ;;
+        *)
+            echo "Error: -A must be 'spades' or 'unicycler', got: $ASSEMBLER_CHOICE" >&2
+            exit 1
+            ;;
+    esac
+elif command -v unicycler >/dev/null 2>&1; then
+    # Unicycler is a BACTERIAL assembler. Auto-selecting it is kept for
+    # backward compatibility; pass -A spades for a eukaryotic genome.
     ASSEMBLER="unicycler"
 elif command -v spades.py >/dev/null 2>&1; then
     ASSEMBLER="spades"
 else
     echo "Error: neither unicycler nor spades.py found in PATH" >&2
     exit 1
+fi
+
+if [[ "$EUKARYOTE" -eq 1 && "$ASSEMBLER" == "unicycler" ]]; then
+    echo "Warning: -E given (eukaryotic genome) but the assembler is Unicycler," >&2
+    echo "         which is designed for bacterial genomes. Consider -A spades." >&2
 fi
 
 mkdir -p "$OUTDIR"
@@ -187,7 +223,9 @@ awk 'function out() { printf "%s\t%d\t%.2f\t%s\n", name, len, len ? 100 * gc / l
     END { if (name != "") out() }' "$FINAL_FASTA" > "$CONTIG_TABLE"
 
 echo "[5/5] Assembly QC (QUAST, BUSCO${KRAKEN_DB:+, Kraken2})..." >&2
-quast.py "$FINAL_FASTA" -o "$OUTDIR/quast" -t "$THREADS" ${REFERENCE:+-r "$REFERENCE"}
+QUAST_EUK=()
+[[ "$EUKARYOTE" -eq 1 ]] && QUAST_EUK=(--eukaryote --fungus)
+quast.py "$FINAL_FASTA" -o "$OUTDIR/quast" -t "$THREADS" "${QUAST_EUK[@]}" ${REFERENCE:+-r "$REFERENCE"}
 
 busco -i "$FINAL_FASTA" -m genome -l "$BUSCO_LINEAGE" -c "$THREADS" \
     -o busco --out_path "$OUTDIR" -f
@@ -211,6 +249,8 @@ SUMMARY="$OUTDIR/assembly_qc_summary.tsv"
 {
     printf 'assembly\t%s\n' "$FINAL_FASTA"
     printf 'assembler\t%s\n' "$ASSEMBLER"
+    printf 'assembler_selected_by\t%s\n' "$([[ -n "$ASSEMBLER_CHOICE" ]] && echo '-A flag' || echo 'auto-detect (PATH)')"
+    printf 'quast_eukaryote_mode\t%s\n' "$([[ "$EUKARYOTE" -eq 1 ]] && echo yes || echo no)"
     printf 'reads_trimmed_with_fastp\t%s\n' "$([[ "$SKIP_TRIM" -eq 1 ]] && echo no || echo yes)"
     awk -F'\t' 'NR > 1 { n++; t += $2; gc += $2 * $3 / 100 }
         END {

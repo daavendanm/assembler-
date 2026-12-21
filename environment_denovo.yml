@@ -12,3 +12,11 @@ dependencies:
   - setuptools
   - busco>=5
   - kraken2
+  # Required by scripts/indel_report.py (also listed in requirements.txt),
+  # which accounts for the large insertions/deletions that bcftools
+  # consensus cannot represent.
+  - biopython
+  # Optional inputs -r/-q of scripts/assemble_unmapped.sh, which identify
+  # which unmapped-read contigs are reference-absent and whether expected
+  # construct sequences were recovered.
+  - blast
